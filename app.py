@@ -9,7 +9,6 @@ import re
 import secrets
 import smtplib
 import sqlite3
-from xml.sax.saxutils import escape
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from functools import wraps
@@ -18,7 +17,7 @@ from pathlib import Path
 import pyotp
 import psycopg
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, send_file, send_from_directory, session
+from flask import Flask, jsonify, request, send_file, session
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from psycopg.rows import dict_row
@@ -28,7 +27,6 @@ from werkzeug.security import check_password_hash
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
-STATIC_DIR = Path(os.environ.get("STATIC_DIR", BASE_DIR.parent / "frontend" / "dist"))
 DATABASE = Path(os.environ.get("INFINITY_DATABASE", BASE_DIR / "inquiries.sqlite3"))
 DATABASE_URL = (
     os.environ.get("DATABASE_URL_POOLED")
@@ -40,6 +38,11 @@ DATABASE_URL = (
 USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 if DATABASE_URL and not USE_POSTGRES:
     raise RuntimeError("DATABASE_URL must be a PostgreSQL connection string.")
+FRONTEND_ORIGINS = {
+    origin.strip().rstrip("/")
+    for origin in os.environ.get("FRONTEND_ORIGIN", "").split(",")
+    if origin.strip()
+}
 MAX_BODY_BYTES = 32_000
 STATUSES = ("New", "Contacted", "Quotation Sent", "Confirmed", "Completed", "Closed")
 
@@ -60,11 +63,7 @@ class PostgresConnection:
     def execute(self, query, parameters=()):
         return self.connection.execute(query.replace("?", "%s"), parameters)
 
-app = Flask(
-    __name__,
-    static_folder=str(STATIC_DIR / "assets"),
-    static_url_path="/assets",
-)
+app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
     MAX_CONTENT_LENGTH=MAX_BODY_BYTES,
@@ -76,7 +75,7 @@ app.config.update(
 if os.environ.get("APP_ENV") == "production" and not os.environ.get("SECRET_KEY"):
     raise RuntimeError("SECRET_KEY must be set in production.")
 
-# Render and Caddy each forward requests through one trusted proxy.
+# Render forwards requests through one trusted proxy.
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 limiter = Limiter(
     get_remote_address,
@@ -173,6 +172,8 @@ if os.environ.get("APP_ENV") == "production":
         raise RuntimeError("Configure Redis or another shared rate-limit store in production.")
     if os.environ.get("REQUIRE_DATABASE_URL", "false").lower() == "true" and not USE_POSTGRES:
         raise RuntimeError("DATABASE_URL must point to a PostgreSQL database in this deployment.")
+    if not FRONTEND_ORIGINS:
+        raise RuntimeError("Set FRONTEND_ORIGIN to the public frontend origin in production.")
 
 
 def require_admin(handler):
@@ -244,6 +245,17 @@ def send_inquiry_notifications(inquiry):
 
 @app.after_request
 def add_security_headers(response):
+    if request.path.startswith("/api/"):
+        response.vary.add("Origin")
+        origin = request.headers.get("Origin", "").rstrip("/")
+        if origin in FRONTEND_ORIGINS:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-CSRF-Token"
+            response.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
+            response.headers["Access-Control-Max-Age"] = "600"
+
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -452,50 +464,9 @@ def too_many_requests(_error):
     return jsonify({"error": "Too many requests. Please wait and try again."}), 429
 
 
-@app.get("/robots.txt")
-def robots():
-    domain = (os.environ.get("SITE_DOMAIN") or os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")).strip().rstrip("/")
-    sitemap_line = f"Sitemap: https://{domain}/sitemap.xml\n" if domain else ""
-    return f"User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/admin/\n{sitemap_line}", 200, {"Content-Type": "text/plain; charset=utf-8"}
-
-
-@app.get("/sitemap.xml")
-def sitemap():
-    domain = (os.environ.get("SITE_DOMAIN") or os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")).strip().rstrip("/")
-    if not domain:
-        return "Sitemap unavailable until SITE_DOMAIN is configured.\n", 404, {"Content-Type": "text/plain; charset=utf-8"}
-    if not domain.startswith(("https://", "http://")):
-        domain = f"https://{domain}"
-    pages = ["/", "/destinations", "/tours", "/travel-styles", "/about", "/contact", "/travel-guide", "/faq", "/privacy", "/booking-information"]
-    pages.extend(f"/destinations/{slug}" for slug in ("maasai-mara", "amboseli", "diani-beach", "mount-kenya", "tsavo", "samburu"))
-    pages.extend(f"/tours/{slug}" for slug in ("maasai-mara-safari", "amboseli-tsavo", "kenya-coast-escape", "kenya-safari-adventure"))
-    page_urls = "".join(f"<url><loc>{escape(domain + path)}</loc></url>" for path in pages)
-    return (f'<?xml version="1.0" encoding="UTF-8"?>\n'
-            f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{page_urls}</urlset>\n',
-            200, {"Content-Type": "application/xml; charset=utf-8"})
-
-
 @app.get("/")
-def homepage():
-    if not (STATIC_DIR / "index.html").is_file():
-        return jsonify({"service": "infinity-travel-api", "message": "Build the React frontend to serve the website."}), 503
-    return send_from_directory(STATIC_DIR, "index.html")
-
-
-@app.get("/<path:path>")
-def frontend_routes(path):
-    if path.startswith("api/"):
-        return jsonify({"error": "Not found."}), 404
-    candidate = STATIC_DIR / path
-    if candidate.is_file():
-        return send_from_directory(STATIC_DIR, path)
-    if path.startswith("assets/") or Path(path).suffix or not (STATIC_DIR / "index.html").is_file():
-        return jsonify({"error": "Not found."}), 404
-    if path == "admin" or path.startswith("admin/"):
-        response = send_from_directory(STATIC_DIR, "index.html")
-        response.headers["X-Robots-Tag"] = "noindex, nofollow"
-        return response
-    return send_from_directory(STATIC_DIR, "index.html")
+def service_info():
+    return jsonify({"service": "infinity-travel-api", "health": "/api/health"})
 
 
 initialize_db()
