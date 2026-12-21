@@ -2,3 +2,4 @@ __pycache__/
 *.py[cod]
 inquiries.sqlite3
 instance/
+.env
