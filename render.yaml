@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: infinity-tours-travel-api
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 30 app:app
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: REQUIRE_DATABASE_URL
+        value: "true"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: INFINITY_ADMIN_USERNAME
+        sync: false
+      - key: INFINITY_ADMIN_PASSWORD_HASH
+        sync: false
+      - key: INFINITY_ADMIN_TOTP_SECRET
+        sync: false
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: RATELIMIT_STORAGE_URI
+        fromService:
+          type: keyvalue
+          name: infinity-rate-limits
+          property: connectionString
+
+  - type: keyvalue
+    name: infinity-rate-limits
+    region: frankfurt
+    plan: free
+    ipAllowList: []
+    maxmemoryPolicy: allkeys-lru
+    persistenceMode: off

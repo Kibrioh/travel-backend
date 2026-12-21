@@ -9,31 +9,61 @@ import re
 import secrets
 import smtplib
 import sqlite3
-from xml.sax.saxutils import escape
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
 
 import pyotp
-from flask import Flask, jsonify, request, send_file, send_from_directory, session
+import psycopg
+from dotenv import load_dotenv
+from flask import Flask, jsonify, request, send_file, session
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from psycopg.rows import dict_row
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash
 
 
 BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = Path(os.environ.get("STATIC_DIR", BASE_DIR.parent / "frontend" / "dist"))
+load_dotenv(BASE_DIR / ".env")
 DATABASE = Path(os.environ.get("INFINITY_DATABASE", BASE_DIR / "inquiries.sqlite3"))
+DATABASE_URL = (
+    os.environ.get("DATABASE_URL_POOLED")
+    or os.environ.get("database_url_pooled")
+    or os.environ.get("DATABASE_URL")
+    or os.environ.get("database_url")
+    or ""
+).strip()
+USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+if DATABASE_URL and not USE_POSTGRES:
+    raise RuntimeError("DATABASE_URL must be a PostgreSQL connection string.")
+FRONTEND_ORIGINS = {
+    origin.strip().rstrip("/")
+    for origin in os.environ.get("FRONTEND_ORIGIN", "").split(",")
+    if origin.strip()
+}
 MAX_BODY_BYTES = 32_000
 STATUSES = ("New", "Contacted", "Quotation Sent", "Confirmed", "Completed", "Closed")
 
-app = Flask(
-    __name__,
-    static_folder=str(STATIC_DIR / "assets"),
-    static_url_path="/assets",
-)
+
+class PostgresConnection:
+    """Small adapter that lets the existing SQL use SQLite-style placeholders."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def __enter__(self):
+        self.connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self.connection.__exit__(exc_type, exc_value, traceback)
+
+    def execute(self, query, parameters=()):
+        return self.connection.execute(query.replace("?", "%s"), parameters)
+
+app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
     MAX_CONTENT_LENGTH=MAX_BODY_BYTES,
@@ -45,7 +75,7 @@ app.config.update(
 if os.environ.get("APP_ENV") == "production" and not os.environ.get("SECRET_KEY"):
     raise RuntimeError("SECRET_KEY must be set in production.")
 
-# The app is only exposed through Caddy in the deployment compose file.
+# Render forwards requests through one trusted proxy.
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 limiter = Limiter(
     get_remote_address,
@@ -58,6 +88,8 @@ logger = logging.getLogger("infinity")
 
 
 def connect_db():
+    if USE_POSTGRES:
+        return PostgresConnection(psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=30))
     DATABASE.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE, timeout=15)
     connection.row_factory = sqlite3.Row
@@ -66,6 +98,31 @@ def connect_db():
 
 
 def initialize_db():
+    if USE_POSTGRES:
+        with connect_db() as connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS inquiries (
+                    id BIGSERIAL PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    phone TEXT NOT NULL,
+                    destination TEXT NOT NULL,
+                    travel_date TEXT,
+                    travellers TEXT,
+                    date_flexible SMALLINT NOT NULL DEFAULT 0,
+                    contact_consent SMALLINT NOT NULL DEFAULT 0,
+                    notes TEXT,
+                    status TEXT NOT NULL DEFAULT 'New',
+                    assigned_to TEXT
+                )"""
+            )
+            connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'New'")
+            connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS assigned_to TEXT")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_created ON inquiries(created_at DESC)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status)")
+        return
+
     with connect_db() as connection:
         connection.execute(
             """CREATE TABLE IF NOT EXISTS inquiries (
@@ -113,6 +170,10 @@ if os.environ.get("APP_ENV") == "production":
         raise RuntimeError("COOKIE_SECURE=true is required in production.")
     if os.environ.get("RATELIMIT_STORAGE_URI", "memory://").startswith("memory://"):
         raise RuntimeError("Configure Redis or another shared rate-limit store in production.")
+    if os.environ.get("REQUIRE_DATABASE_URL", "false").lower() == "true" and not USE_POSTGRES:
+        raise RuntimeError("DATABASE_URL must point to a PostgreSQL database in this deployment.")
+    if not FRONTEND_ORIGINS:
+        raise RuntimeError("Set FRONTEND_ORIGIN to the public frontend origin in production.")
 
 
 def require_admin(handler):
@@ -184,6 +245,17 @@ def send_inquiry_notifications(inquiry):
 
 @app.after_request
 def add_security_headers(response):
+    if request.path.startswith("/api/"):
+        response.vary.add("Origin")
+        origin = request.headers.get("Origin", "").rstrip("/")
+        if origin in FRONTEND_ORIGINS:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-CSRF-Token"
+            response.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
+            response.headers["Access-Control-Max-Age"] = "600"
+
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -205,7 +277,7 @@ def health():
     try:
         with connect_db() as connection:
             connection.execute("SELECT 1")
-    except sqlite3.Error:
+    except (sqlite3.Error, psycopg.Error):
         return jsonify({"status": "unavailable"}), 503
     return jsonify({"status": "ok", "service": "infinity-travel-api"})
 
@@ -251,17 +323,21 @@ def create_inquiry():
         return jsonify({"error": "Please check the submitted details.", "fields": errors}), 400
 
     with connect_db() as connection:
-        cursor = connection.execute(
-            """INSERT INTO inquiries
+        insert_query = """INSERT INTO inquiries
                (created_at, name, email, phone, destination, travel_date, travellers, date_flexible, contact_consent, notes)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+        if USE_POSTGRES:
+            insert_query += " RETURNING id"
+        cursor = connection.execute(
+            insert_query,
             (
                 datetime.now(timezone.utc).isoformat(), name, email, phone, destination,
                 travel_date or None, travellers, int(flexible), int(contact_consent), notes or None,
             ),
         )
+        inquiry_id = cursor.fetchone()["id"] if USE_POSTGRES else cursor.lastrowid
         inquiry = {
-            "id": cursor.lastrowid, "name": name, "email": email, "phone": phone,
+            "id": inquiry_id, "name": name, "email": email, "phone": phone,
             "destination": destination, "travel_date": travel_date, "travellers": travellers, "notes": notes,
         }
 
@@ -325,13 +401,13 @@ def admin_inquiries():
     page_size = 50
     with connect_db() as connection:
         if status in STATUSES:
-            total = connection.execute("SELECT COUNT(*) FROM inquiries WHERE status = ?", (status,)).fetchone()[0]
+            total = connection.execute("SELECT COUNT(*) AS total FROM inquiries WHERE status = ?", (status,)).fetchone()["total"]
             rows = connection.execute(
                 "SELECT * FROM inquiries WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 (status, page_size, (page - 1) * page_size),
             ).fetchall()
         else:
-            total = connection.execute("SELECT COUNT(*) FROM inquiries").fetchone()[0]
+            total = connection.execute("SELECT COUNT(*) AS total FROM inquiries").fetchone()["total"]
             rows = connection.execute(
                 "SELECT * FROM inquiries ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 (page_size, (page - 1) * page_size),
@@ -388,48 +464,9 @@ def too_many_requests(_error):
     return jsonify({"error": "Too many requests. Please wait and try again."}), 429
 
 
-@app.get("/robots.txt")
-def robots():
-    return "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/admin/\n", 200, {"Content-Type": "text/plain; charset=utf-8"}
-
-
-@app.get("/sitemap.xml")
-def sitemap():
-    domain = os.environ.get("SITE_DOMAIN", "").strip().rstrip("/")
-    if not domain:
-        return "Sitemap unavailable until SITE_DOMAIN is configured.\n", 404, {"Content-Type": "text/plain; charset=utf-8"}
-    if not domain.startswith(("https://", "http://")):
-        domain = f"https://{domain}"
-    pages = ["/", "/destinations", "/tours", "/travel-styles", "/about", "/contact", "/travel-guide"]
-    pages.extend(f"/destinations/{slug}" for slug in ("maasai-mara", "amboseli", "diani-beach", "mount-kenya", "tsavo", "samburu"))
-    pages.extend(f"/tours/{slug}" for slug in ("maasai-mara-safari", "amboseli-tsavo", "kenya-coast-escape", "kenya-safari-adventure"))
-    page_urls = "".join(f"<url><loc>{escape(domain + path)}</loc></url>" for path in pages)
-    return (f'<?xml version="1.0" encoding="UTF-8"?>\n'
-            f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{page_urls}</urlset>\n',
-            200, {"Content-Type": "application/xml; charset=utf-8"})
-
-
 @app.get("/")
-def homepage():
-    if not (STATIC_DIR / "index.html").is_file():
-        return jsonify({"service": "infinity-travel-api", "message": "Build the React frontend to serve the website."}), 503
-    return send_from_directory(STATIC_DIR, "index.html")
-
-
-@app.get("/<path:path>")
-def frontend_routes(path):
-    if path.startswith("api/"):
-        return jsonify({"error": "Not found."}), 404
-    candidate = STATIC_DIR / path
-    if candidate.is_file():
-        return send_from_directory(STATIC_DIR, path)
-    if path.startswith("assets/") or Path(path).suffix or not (STATIC_DIR / "index.html").is_file():
-        return jsonify({"error": "Not found."}), 404
-    if path == "admin" or path.startswith("admin/"):
-        response = send_from_directory(STATIC_DIR, "index.html")
-        response.headers["X-Robots-Tag"] = "noindex, nofollow"
-        return response
-    return send_from_directory(STATIC_DIR, "index.html")
+def service_info():
+    return jsonify({"service": "infinity-travel-api", "health": "/api/health"})
 
 
 initialize_db()
