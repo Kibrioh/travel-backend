@@ -1,6 +1,7 @@
 """Infinity Tours & Travel website and enquiry API."""
 
 import csv
+import hashlib
 import hmac
 import io
 import logging
@@ -14,7 +15,6 @@ from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
 
-import pyotp
 import psycopg
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_file, session
@@ -22,7 +22,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from psycopg.rows import dict_row
 from werkzeug.middleware.proxy_fix import ProxyFix
-from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -121,6 +121,23 @@ def initialize_db():
             connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS assigned_to TEXT")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_created ON inquiries(created_at DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status)")
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS admin_accounts (
+                    username TEXT PRIMARY KEY,
+                    email TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    password_code_hash TEXT,
+                    password_code_expires_at TEXT,
+                    password_code_attempts INTEGER NOT NULL DEFAULT 0,
+                    login_code_hash TEXT,
+                    login_code_expires_at TEXT,
+                    login_code_attempts INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
+            connection.execute("ALTER TABLE admin_accounts ADD COLUMN IF NOT EXISTS login_code_hash TEXT")
+            connection.execute("ALTER TABLE admin_accounts ADD COLUMN IF NOT EXISTS login_code_expires_at TEXT")
+            connection.execute("ALTER TABLE admin_accounts ADD COLUMN IF NOT EXISTS login_code_attempts INTEGER NOT NULL DEFAULT 0")
+            seed_admin_account(connection)
         return
 
     with connect_db() as connection:
@@ -148,6 +165,59 @@ def initialize_db():
             connection.execute("ALTER TABLE inquiries ADD COLUMN assigned_to TEXT")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_created ON inquiries(created_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status)")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS admin_accounts (
+                username TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                password_code_hash TEXT,
+                password_code_expires_at TEXT,
+                password_code_attempts INTEGER NOT NULL DEFAULT 0,
+                login_code_hash TEXT,
+                login_code_expires_at TEXT,
+                login_code_attempts INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        admin_columns = {row["name"] for row in connection.execute("PRAGMA table_info(admin_accounts)")}
+        if "login_code_hash" not in admin_columns:
+            connection.execute("ALTER TABLE admin_accounts ADD COLUMN login_code_hash TEXT")
+        if "login_code_expires_at" not in admin_columns:
+            connection.execute("ALTER TABLE admin_accounts ADD COLUMN login_code_expires_at TEXT")
+        if "login_code_attempts" not in admin_columns:
+            connection.execute("ALTER TABLE admin_accounts ADD COLUMN login_code_attempts INTEGER NOT NULL DEFAULT 0")
+        seed_admin_account(connection)
+
+
+def seed_admin_account(connection):
+    username = os.environ.get("INFINITY_ADMIN_USERNAME", "").strip()
+    email = os.environ.get("INFINITY_ADMIN_EMAIL", "").strip().lower()
+    password_hash = os.environ.get("INFINITY_ADMIN_PASSWORD_HASH", "").strip()
+    initial_password = os.environ.get("INFINITY_ADMIN_INITIAL_PASSWORD", "")
+    if initial_password:
+        password_hash = generate_password_hash(initial_password)
+    if not (username and email and password_hash):
+        return
+    connection.execute(
+        """INSERT INTO admin_accounts (username, email, password_hash)
+           VALUES (?, ?, ?) ON CONFLICT (username) DO NOTHING""",
+        (username, email, password_hash),
+    )
+
+
+def admin_account(username=None):
+    username = username or os.environ.get("INFINITY_ADMIN_USERNAME", "").strip()
+    if not username:
+        return None
+    with connect_db() as connection:
+        return connection.execute("SELECT * FROM admin_accounts WHERE username = ?", (username,)).fetchone()
+
+
+def admin_email_code_digest(purpose, username, code):
+    return hmac.new(
+        app.secret_key.encode("utf-8"),
+        f"admin-email-code:{purpose}:{username}:{code}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def clean(value, limit):
@@ -157,15 +227,23 @@ def clean(value, limit):
 
 
 def admin_configured():
-    return all(
-        os.environ.get(key)
-        for key in ("INFINITY_ADMIN_USERNAME", "INFINITY_ADMIN_PASSWORD_HASH", "INFINITY_ADMIN_TOTP_SECRET")
+    has_identity = bool(
+        os.environ.get("INFINITY_ADMIN_USERNAME")
+        and os.environ.get("INFINITY_ADMIN_EMAIL")
     )
+    if not has_identity:
+        return False
+    try:
+        if admin_account():
+            return True
+    except (sqlite3.Error, psycopg.Error):
+        pass
+    return bool(os.environ.get("INFINITY_ADMIN_PASSWORD_HASH") or os.environ.get("INFINITY_ADMIN_INITIAL_PASSWORD"))
 
 
 if os.environ.get("APP_ENV") == "production":
-    if not admin_configured():
-        raise RuntimeError("Configure the staff username, password hash, and TOTP secret in production.")
+    if not all(os.environ.get(key) for key in ("INFINITY_ADMIN_USERNAME", "INFINITY_ADMIN_EMAIL")):
+        raise RuntimeError("Configure the staff username and email in production.")
     if os.environ.get("COOKIE_SECURE", "false").lower() != "true":
         raise RuntimeError("COOKIE_SECURE=true is required in production.")
     if os.environ.get("RATELIMIT_STORAGE_URI", "memory://").startswith("memory://"):
@@ -241,6 +319,41 @@ def send_inquiry_notifications(inquiry):
                 client.send_message(message)
     except (OSError, smtplib.SMTPException, ValueError):
         logger.warning("Inquiry notification delivery failed for inquiry id %s", inquiry["id"])
+
+
+def send_admin_email_code(recipient, code, purpose):
+    host = os.environ.get("SMTP_HOST")
+    sender = os.environ.get("MAIL_FROM")
+    if not host or not sender or not recipient:
+        return False
+
+    is_login = purpose == "login"
+    purpose_label = "admin sign-in" if is_login else "password change"
+    message = EmailMessage()
+    message["Subject"] = f"Your Infinity Tours {purpose_label} code"
+    message["From"] = sender
+    message["To"] = recipient
+    message.set_content(
+        f"A {purpose_label} was requested for the Infinity Tours admin account.\n\n"
+        f"Your verification code is: {code}\n\n"
+        "The code expires in 10 minutes and can be used once. If you did not request this, "
+        "you can ignore this email."
+    )
+    try:
+        port = int(os.environ.get("SMTP_PORT", "587"))
+        with smtplib.SMTP(host, port, timeout=12) as client:
+            client.ehlo()
+            client.starttls()
+            client.ehlo()
+            username = os.environ.get("SMTP_USERNAME")
+            password = os.environ.get("SMTP_PASSWORD")
+            if username and password:
+                client.login(username, password)
+            client.send_message(message)
+        return True
+    except (OSError, smtplib.SMTPException, ValueError):
+        logger.warning("Admin %s verification email delivery failed", purpose_label)
+        return False
 
 
 @app.after_request
@@ -357,17 +470,93 @@ def admin_login():
     if not admin_configured():
         return jsonify({"error": "Staff access is not configured."}), 503
     payload = request.get_json(silent=True) or {}
-    username = str(payload.get("username", ""))
+    username = str(payload.get("username", "")).strip().lower()
     password = str(payload.get("password", ""))
-    otp = re.sub(r"\s", "", str(payload.get("otp", "")))
-    valid_user = hmac.compare_digest(username, os.environ["INFINITY_ADMIN_USERNAME"])
+    account = admin_account()
+    if not account:
+        return jsonify({"error": "Staff access is not configured."}), 503
+    valid_user = hmac.compare_digest(username, account["username"])
     try:
-        valid_password = check_password_hash(os.environ["INFINITY_ADMIN_PASSWORD_HASH"], password)
-        valid_otp = pyotp.TOTP(os.environ["INFINITY_ADMIN_TOTP_SECRET"]).verify(otp, valid_window=1)
+        valid_password = check_password_hash(account["password_hash"], password)
     except (ValueError, TypeError):
-        valid_password, valid_otp = False, False
-    if not (valid_user and valid_password and valid_otp):
-        return jsonify({"error": "Username, password, or verification code is incorrect."}), 401
+        valid_password = False
+    if not (valid_user and valid_password):
+        return jsonify({"error": "Email or password is incorrect."}), 401
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    code_hash = admin_email_code_digest("login", username, code)
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    with connect_db() as connection:
+        connection.execute(
+            """UPDATE admin_accounts
+               SET login_code_hash = ?, login_code_expires_at = ?, login_code_attempts = 0
+               WHERE username = ?""",
+            (code_hash, expires_at, username),
+        )
+    if not send_admin_email_code(account["email"], code, "login"):
+        with connect_db() as connection:
+            connection.execute(
+                """UPDATE admin_accounts
+                   SET login_code_hash = NULL, login_code_expires_at = NULL, login_code_attempts = 0
+                   WHERE username = ?""",
+                (username,),
+            )
+        return jsonify({"error": "We could not send a sign-in code. Check the email service and try again."}), 503
+
+    local, _, domain = account["email"].partition("@")
+    masked_email = f"{local[:1]}{'*' * max(2, len(local) - 1)}@{domain}"
+    return jsonify({"code_sent": True, "email": masked_email, "expires_in_seconds": 600}), 202
+
+
+@app.post("/api/admin/login/verify")
+@limiter.limit("10 per hour")
+def verify_admin_login():
+    if not admin_configured():
+        return jsonify({"error": "Staff access is not configured."}), 503
+    payload = request.get_json(silent=True) or {}
+    username = str(payload.get("username", "")).strip().lower()
+    code = re.sub(r"\s", "", str(payload.get("code", "")))
+    if not re.fullmatch(r"\d{6}", code):
+        return jsonify({"error": "Enter the six-digit email code."}), 400
+
+    account = admin_account(username)
+    if not account or not account["login_code_hash"] or not account["login_code_expires_at"]:
+        return jsonify({"error": "Request a new sign-in code by entering your password."}), 400
+
+    try:
+        expires_at = datetime.fromisoformat(account["login_code_expires_at"])
+    except ValueError:
+        expires_at = datetime.min.replace(tzinfo=timezone.utc)
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) > expires_at:
+        with connect_db() as connection:
+            connection.execute(
+                "UPDATE admin_accounts SET login_code_hash = NULL, login_code_expires_at = NULL, login_code_attempts = 0 WHERE username = ?",
+                (username,),
+            )
+        return jsonify({"error": "That sign-in code has expired. Enter your password to request another."}), 400
+    if account["login_code_attempts"] >= 5:
+        with connect_db() as connection:
+            connection.execute(
+                "UPDATE admin_accounts SET login_code_hash = NULL, login_code_expires_at = NULL, login_code_attempts = 0 WHERE username = ?",
+                (username,),
+            )
+        return jsonify({"error": "Too many incorrect codes. Enter your password to request a new one."}), 429
+    expected_hash = admin_email_code_digest("login", username, code)
+    if not hmac.compare_digest(expected_hash, account["login_code_hash"]):
+        with connect_db() as connection:
+            connection.execute(
+                "UPDATE admin_accounts SET login_code_attempts = login_code_attempts + 1 WHERE username = ?",
+                (username,),
+            )
+        return jsonify({"error": "That email code is incorrect."}), 401
+
+    with connect_db() as connection:
+        connection.execute(
+            "UPDATE admin_accounts SET login_code_hash = NULL, login_code_expires_at = NULL, login_code_attempts = 0 WHERE username = ?",
+            (username,),
+        )
 
     session.clear()
     session.permanent = True
@@ -391,6 +580,108 @@ def admin_session():
 def admin_logout():
     session.clear()
     return jsonify({"authenticated": False})
+
+
+@app.post("/api/admin/password-change/request")
+@limiter.limit("3 per hour")
+@require_admin
+def request_admin_password_change():
+    payload = request.get_json(silent=True) or {}
+    username = session.get("admin_user", "")
+    account = admin_account(username)
+    if not account:
+        return jsonify({"error": "Staff account was not found."}), 404
+    try:
+        valid_password = check_password_hash(account["password_hash"], str(payload.get("current_password", "")))
+    except (ValueError, TypeError):
+        valid_password = False
+    if not valid_password:
+        return jsonify({"error": "Current password is incorrect."}), 401
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    code_hash = admin_email_code_digest("password-change", username, code)
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    with connect_db() as connection:
+        connection.execute(
+            """UPDATE admin_accounts
+               SET password_code_hash = ?, password_code_expires_at = ?, password_code_attempts = 0
+               WHERE username = ?""",
+            (code_hash, expires_at, username),
+        )
+
+    if not send_admin_email_code(account["email"], code, "password-change"):
+        with connect_db() as connection:
+            connection.execute(
+                """UPDATE admin_accounts
+                   SET password_code_hash = NULL, password_code_expires_at = NULL, password_code_attempts = 0
+                   WHERE username = ?""",
+                (username,),
+            )
+        return jsonify({"error": "We could not send a verification email. Check the mail service configuration and try again."}), 503
+
+    local, _, domain = account["email"].partition("@")
+    masked_email = f"{local[:1]}{'*' * max(2, len(local) - 1)}@{domain}"
+    return jsonify({"sent": True, "email": masked_email, "expires_in_seconds": 600})
+
+
+@app.post("/api/admin/password-change/confirm")
+@limiter.limit("10 per hour")
+@require_admin
+def confirm_admin_password_change():
+    payload = request.get_json(silent=True) or {}
+    username = session.get("admin_user", "")
+    account = admin_account(username)
+    if not account:
+        return jsonify({"error": "Staff account was not found."}), 404
+
+    code = re.sub(r"\s", "", str(payload.get("code", "")))
+    new_password = str(payload.get("new_password", ""))
+    if not re.fullmatch(r"\d{6}", code):
+        return jsonify({"error": "Enter the six-digit email code."}), 400
+    if len(new_password) < 12 or not re.search(r"[A-Za-z]", new_password) or not re.search(r"\d", new_password):
+        return jsonify({"error": "Use at least 12 characters, including a letter and a number."}), 400
+
+    with connect_db() as connection:
+        account = connection.execute("SELECT * FROM admin_accounts WHERE username = ?", (username,)).fetchone()
+        if not account or not account["password_code_hash"] or not account["password_code_expires_at"]:
+            return jsonify({"error": "Request a new email verification code first."}), 400
+        try:
+            expires_at = datetime.fromisoformat(account["password_code_expires_at"])
+        except ValueError:
+            expires_at = datetime.min.replace(tzinfo=timezone.utc)
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > expires_at:
+            connection.execute(
+                "UPDATE admin_accounts SET password_code_hash = NULL, password_code_expires_at = NULL, password_code_attempts = 0 WHERE username = ?",
+                (username,),
+            )
+            return jsonify({"error": "That code has expired. Request a new one."}), 400
+        if account["password_code_attempts"] >= 5:
+            connection.execute(
+                "UPDATE admin_accounts SET password_code_hash = NULL, password_code_expires_at = NULL, password_code_attempts = 0 WHERE username = ?",
+                (username,),
+            )
+            return jsonify({"error": "Too many incorrect codes. Request a new one."}), 429
+        expected_hash = admin_email_code_digest("password-change", username, code)
+        if not hmac.compare_digest(expected_hash, account["password_code_hash"]):
+            connection.execute(
+                "UPDATE admin_accounts SET password_code_attempts = password_code_attempts + 1 WHERE username = ?",
+                (username,),
+            )
+            return jsonify({"error": "That email code is incorrect."}), 401
+        connection.execute(
+            """UPDATE admin_accounts
+               SET password_hash = ?, password_code_hash = NULL, password_code_expires_at = NULL, password_code_attempts = 0
+               WHERE username = ?""",
+            (generate_password_hash(new_password), username),
+        )
+
+    session.clear()
+    session.permanent = True
+    session["admin_user"] = username
+    session["csrf_token"] = secrets.token_urlsafe(32)
+    return jsonify({"changed": True, "csrf_token": session["csrf_token"]})
 
 
 @app.get("/api/admin/inquiries")
@@ -470,6 +761,12 @@ def service_info():
 
 
 initialize_db()
+
+if os.environ.get("APP_ENV") == "production":
+    if not admin_configured():
+        raise RuntimeError("Configure an initial admin password hash or password in production.")
+    if not all(os.environ.get(key) for key in ("SMTP_HOST", "MAIL_FROM")):
+        raise RuntimeError("Configure SMTP_HOST and MAIL_FROM for admin password verification emails.")
 
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5000")), debug=False)
