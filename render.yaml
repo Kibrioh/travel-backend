@@ -34,6 +34,14 @@ services:
         sync: false
       - key: MAIL_FROM
         sync: false
+      # Turns on the chat assistant. Create a key at https://platform.claude.com and set a spend limit there.
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: CHAT_MODEL
+        value: claude-opus-5-6
+      # Most chat messages answered per day across all visitors.
+      - key: CHAT_DAILY_LIMIT
+        value: "300"
       - key: FRONTEND_ORIGIN
         sync: false
       - key: RATELIMIT_STORAGE_URI

@@ -24,9 +24,13 @@ from psycopg.rows import dict_row
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
-
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+
+# These read environment settings, so they are imported after .env is loaded.
+import assistant  # noqa: E402
+from pricing import DEFAULT_PRICES, PricingError, clean_price_updates, estimate_trip, trip_options  # noqa: E402
+
 DATABASE = Path(os.environ.get("INFINITY_DATABASE", BASE_DIR / "inquiries.sqlite3"))
 DATABASE_URL = (
     os.environ.get("DATABASE_URL_POOLED")
@@ -103,6 +107,18 @@ def connect_db():
     return connection
 
 
+PRICES_TABLE = "CREATE TABLE IF NOT EXISTS prices (key TEXT PRIMARY KEY, amount DOUBLE PRECISION NOT NULL, updated_at TEXT NOT NULL)"
+
+
+def current_prices():
+    prices = {key: item["default"] for key, item in DEFAULT_PRICES.items()}
+    with connect_db() as connection:
+        for row in connection.execute("SELECT key, amount FROM prices").fetchall():
+            if row["key"] in prices:
+                prices[row["key"]] = row["amount"]
+    return prices
+
+
 def initialize_db():
     if USE_POSTGRES:
         with connect_db() as connection:
@@ -143,6 +159,7 @@ def initialize_db():
             connection.execute("ALTER TABLE admin_accounts ADD COLUMN IF NOT EXISTS login_code_hash TEXT")
             connection.execute("ALTER TABLE admin_accounts ADD COLUMN IF NOT EXISTS login_code_expires_at TEXT")
             connection.execute("ALTER TABLE admin_accounts ADD COLUMN IF NOT EXISTS login_code_attempts INTEGER NOT NULL DEFAULT 0")
+            connection.execute(PRICES_TABLE)
             seed_admin_account(connection)
         return
 
@@ -191,6 +208,7 @@ def initialize_db():
             connection.execute("ALTER TABLE admin_accounts ADD COLUMN login_code_expires_at TEXT")
         if "login_code_attempts" not in admin_columns:
             connection.execute("ALTER TABLE admin_accounts ADD COLUMN login_code_attempts INTEGER NOT NULL DEFAULT 0")
+        connection.execute(PRICES_TABLE)
         seed_admin_account(connection)
 
 
@@ -468,6 +486,61 @@ def create_inquiry():
             "booking_confirmed": False,
         }
     ), 201
+
+
+@app.get("/api/trip-options")
+def get_trip_options():
+    return jsonify({**trip_options(), "chat_available": assistant.configured()})
+
+
+@app.post("/api/estimate")
+@limiter.limit("60 per minute")
+def create_estimate():
+    try:
+        return jsonify(estimate_trip(request.get_json(silent=True), current_prices()))
+    except PricingError as error:
+        return jsonify({"error": str(error)}), 400
+
+
+@app.post("/api/chat")
+@limiter.limit("8 per minute; 60 per day")
+@limiter.limit(lambda: f"{os.environ.get('CHAT_DAILY_LIMIT', '300')} per day", key_func=lambda: "all-visitors")
+def chat():
+    if not assistant.configured():
+        return jsonify({"error": "The chat assistant is not available right now."}), 503
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Send a message."}), 400
+    try:
+        return jsonify(assistant.reply_to(payload.get("messages"), current_prices()))
+    except assistant.ChatError as error:
+        return jsonify({"error": error.message}), error.status
+
+
+@app.get("/api/admin/prices")
+@require_admin
+def admin_prices():
+    prices = current_prices()
+    return jsonify({"prices": [{**item, "amount": prices[key]} for key, item in DEFAULT_PRICES.items()]})
+
+
+@app.patch("/api/admin/prices")
+@require_admin
+def update_prices():
+    payload = request.get_json(silent=True)
+    try:
+        updates = clean_price_updates(payload.get("prices") if isinstance(payload, dict) else None)
+    except PricingError as error:
+        return jsonify({"error": str(error)}), 400
+    now = datetime.now(timezone.utc).isoformat()
+    with connect_db() as connection:
+        for key, amount in updates.items():
+            connection.execute(
+                """INSERT INTO prices (key, amount, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT (key) DO UPDATE SET amount = excluded.amount, updated_at = excluded.updated_at""",
+                (key, amount, now),
+            )
+    return admin_prices()
 
 
 @app.post("/api/admin/login")
