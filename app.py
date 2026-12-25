@@ -68,7 +68,13 @@ app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
     MAX_CONTENT_LENGTH=MAX_BODY_BYTES,
     SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Strict",
+    # The frontend and API live on different sites (e.g. two *.onrender.com hosts), so the session
+    # cookie must be SameSite=None to be sent on credentialed fetches. CSRF tokens + the CORS allowlist
+    # protect the admin endpoints. Override with SESSION_COOKIE_SAMESITE=Lax if both share a site.
+    SESSION_COOKIE_SAMESITE=os.environ.get(
+        "SESSION_COOKIE_SAMESITE",
+        "None" if os.environ.get("COOKIE_SECURE", "false").lower() == "true" else "Lax",
+    ),
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "false").lower() == "true",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
 )
