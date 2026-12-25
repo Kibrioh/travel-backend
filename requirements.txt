@@ -3,4 +3,4 @@ Flask-Limiter[redis]>=3.12,<5.0
 gunicorn>=23,<24; platform_system != "Windows"
 psycopg[binary]>=3.2,<4.0
 python-dotenv>=1.0,<2.0
-anthropic>=2.25,<3.0
+openai>=3.76,<4.0

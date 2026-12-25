@@ -1,5 +1,6 @@
 """Run with: python -m unittest discover tests"""
 
+import json
 import os
 import sys
 import tempfile
@@ -12,7 +13,7 @@ os.environ["INFINITY_DATABASE"] = str(Path(tempfile.mkdtemp()) / "test.sqlite3")
 for name in ("DATABASE_URL", "DATABASE_URL_POOLED", "database_url", "database_url_pooled"):
     os.environ[name] = ""  # an empty value also stops .env from supplying the real database
 os.environ.update(
-    APP_ENV="test", ANTHROPIC_API_KEY="test-key", RATELIMIT_STORAGE_URI="memory://", CHAT_MODEL="",
+    APP_ENV="test", OPENAI_API_KEY="test-key", RATELIMIT_STORAGE_URI="memory://", CHAT_MODEL="",
     INFINITY_ADMIN_USERNAME="staff@example.com", INFINITY_ADMIN_EMAIL="staff@example.com",
     INFINITY_ADMIN_INITIAL_PASSWORD="only-for-tests-1",
 )
@@ -95,8 +96,16 @@ class TripCosts(unittest.TestCase):
             self.assertEqual(self.save(bad).status_code, 400, bad)
 
 
-def message(stop_reason, *content):
-    return NS(stop_reason=stop_reason, content=list(content))
+def reply(*output, status="completed"):
+    return NS(status=status, output=list(output))
+
+
+def call(trip):
+    return NS(type="function_call", call_id="c1", name="estimate_trip", arguments=trip if isinstance(trip, str) else json.dumps(trip))
+
+
+def say(text, kind="output_text"):
+    return NS(type="message", content=[NS(type=kind, text=text)])
 
 
 class Chat(unittest.TestCase):
@@ -105,35 +114,37 @@ class Chat(unittest.TestCase):
 
     def ask(self, replies, messages=None):
         create = mock.Mock(side_effect=replies)
-        fake = NS(beta=NS(messages=NS(create=create)))
+        fake = NS(responses=NS(create=create))
         with mock.patch.object(assistant, "get_client", return_value=fake):
             response = self.client.post("/api/chat", json={"messages": messages or [{"role": "user", "content": "How much?"}]})
         return response, create
 
     def test_uses_the_calculator(self):
-        call = NS(type="tool_use", id="t1", name="estimate_trip", input=TRIP)
-        response, create = self.ask([message("tool_use", call), message("end_turn", NS(type="text", text="About $3,400."))])
+        thinking = NS(type="reasoning")
+        response, create = self.ask([reply(thinking, call(TRIP)), reply(say("About $3,400."))])
         self.assertEqual(response.json["reply"], "About $3,400.")
         self.assertEqual(response.json["estimates"][0]["total"], 3400)
-        self.assertEqual(create.call_args.kwargs["messages"][-1]["content"][0]["tool_use_id"], "t1")
+        sent = create.call_args.kwargs["input"]
+        self.assertIn(thinking, sent)
+        self.assertEqual((sent[-1]["call_id"], json.loads(sent[-1]["output"])["total"]), ("c1", 3400))
 
     def test_bad_tool_input_goes_back_as_an_error(self):
-        call = NS(type="tool_use", id="t1", name="estimate_trip", input={**TRIP, "adults": 99})
-        response, create = self.ask([message("tool_use", call), message("end_turn", NS(type="text", text="Up to 20."))])
-        self.assertTrue(create.call_args.kwargs["messages"][-1]["content"][0]["is_error"])
-        self.assertEqual(response.json["estimates"], [])
+        for bad in ({**TRIP, "adults": 99}, "{broken"):
+            response, create = self.ask([reply(call(bad)), reply(say("Up to 20."))])
+            self.assertIn("error", json.loads(create.call_args.kwargs["input"][-1]["output"]))
+            self.assertEqual(response.json["estimates"], [])
 
     def test_refusal_loops_and_bad_history(self):
-        self.assertEqual(self.ask([message("refusal")])[0].status_code, 200)
-        call = NS(type="tool_use", id="t1", name="estimate_trip", input=TRIP)
-        response, create = self.ask([message("tool_use", call)] * 9)
+        self.assertIn("can't help", self.ask([reply(say("no", "refusal"))])[0].json["reply"])
+        self.assertEqual(self.ask([reply(call(TRIP), status="incomplete")])[0].status_code, 502)
+        response, create = self.ask([reply(call(TRIP))] * 9)
         self.assertEqual((response.status_code, create.call_count), (502, assistant.MAX_ROUNDS))
         for bad in ([{"role": "system", "content": "x"}], [{"role": "user", "content": " "}], [{"role": "assistant", "content": "x"}],
                     [{"role": "user", "content": "x" * 1001}], "hello"):
             self.assertEqual(self.ask([], bad)[0].status_code, 400, bad)
 
     def test_unavailable_without_a_key(self):
-        with mock.patch.dict(os.environ, ANTHROPIC_API_KEY=""):
+        with mock.patch.dict(os.environ, OPENAI_API_KEY=""):
             self.assertEqual(self.ask([])[0].status_code, 503)
             self.assertFalse(self.client.get("/api/trip-options").json["chat_available"])
 

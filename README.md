@@ -16,7 +16,7 @@ Never commit `.env`, database files, password hashes, SMTP credentials, or custo
 
 `pricing.py` holds the starting prices and the calculator. Staff change prices under **Prices** in the admin dashboard; changes are saved in the `prices` table and override the starting prices. The trip planner (`/api/estimate`) and the chat assistant (`/api/chat`) use the same calculator.
 
-The chat needs `ANTHROPIC_API_KEY` (https://platform.claude.com). Without it the chat reports that it is unavailable and the planner still works. `CHAT_MODEL` sets the Claude model and `CHAT_DAILY_LIMIT` caps messages per day. Set a monthly spend limit in the Claude Console as well. Chat text is sent to Anthropic and is not stored by this API.
+The chat needs `OPENAI_API_KEY` (https://platform.openai.com) on an account with API credit; a ChatGPT subscription does not include it. Without it the chat reports that it is unavailable and the planner still works. `CHAT_MODEL` sets the OpenAI model and `CHAT_DAILY_LIMIT` caps messages per day. Set a monthly spend limit in the OpenAI dashboard as well. Chat text is sent to OpenAI and is not stored by this API.
 
 Run the tests with `python -m unittest discover tests`.
 
