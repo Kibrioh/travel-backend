@@ -4,12 +4,16 @@ import csv
 import hashlib
 import hmac
 import io
+import json
 import logging
 import os
 import re
 import secrets
 import smtplib
 import sqlite3
+import threading
+import urllib.error
+import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from functools import wraps
@@ -17,7 +21,7 @@ from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, send_file, session
+from flask import Flask, g, jsonify, request, send_file, session
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from psycopg.rows import dict_row
@@ -236,6 +240,19 @@ def admin_account(username=None):
         return connection.execute("SELECT * FROM admin_accounts WHERE username = ?", (username,)).fetchone()
 
 
+def login_code_required():
+    """Emailed sign-in codes stay on unless the setting is exactly "false"."""
+    return os.environ.get("ADMIN_LOGIN_CODE_REQUIRED", "true").strip().lower() != "false"
+
+
+def start_admin_session(username):
+    session.clear()
+    session.permanent = True
+    session["admin_user"] = username
+    session["csrf_token"] = secrets.token_urlsafe(32)
+    return jsonify({"authenticated": True, "username": username, "csrf_token": session["csrf_token"]})
+
+
 def admin_email_code_digest(purpose, username, code):
     return hmac.new(
         app.secret_key.encode("utf-8"),
@@ -295,6 +312,72 @@ def require_admin(handler):
     return wrapped
 
 
+def mail_error_summary(error):
+    """Describe a mail failure for the logs without addresses, credentials or server text."""
+    code = getattr(error, "smtp_code", None) or getattr(error, "errno", None)
+    return f"{type(error).__name__}, code {code}" if code else type(error).__name__
+
+
+def whatsapp_text(value, fallback):
+    """WhatsApp rejects template values that are empty or contain line breaks or long runs of spaces."""
+    return " ".join(str(value or "").split())[:120] or fallback
+
+
+def send_whatsapp_alert(inquiry):
+    """Alert staff through Meta's WhatsApp Cloud API. Contact details stay in the dashboard."""
+    token = os.environ.get("WHATSAPP_ACCESS_TOKEN", "").strip()
+    phone_number_id = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+    recipient = re.sub(r"\D", "", os.environ.get("WHATSAPP_NOTIFY_TO", ""))
+    if not all((token, phone_number_id, recipient)):
+        return False
+
+    values = (
+        str(inquiry["id"]),
+        whatsapp_text(inquiry["name"], "Not provided"),
+        whatsapp_text(inquiry["destination"], "Not provided"),
+        whatsapp_text(inquiry["travel_date"], "Flexible"),
+        whatsapp_text(inquiry["travellers"], "Not provided"),
+    )
+    body = {
+        "messaging_product": "whatsapp",
+        "to": recipient,
+        "type": "template",
+        "template": {
+            "name": os.environ.get("WHATSAPP_TEMPLATE_NAME") or "new_trip_enquiry",
+            "language": {"code": os.environ.get("WHATSAPP_TEMPLATE_LANGUAGE") or "en"},
+            "components": [{"type": "body", "parameters": [{"type": "text", "text": value} for value in values]}],
+        },
+    }
+    version = os.environ.get("WHATSAPP_API_VERSION") or "v26.0"
+    try:
+        api_request = urllib.request.Request(
+            f"https://graph.facebook.com/{version}/{phone_number_id}/messages",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(api_request, timeout=10):
+            return True
+    except urllib.error.HTTPError as error:
+        try:
+            meta_code = json.loads(error.read())["error"]["code"]
+        except (OSError, ValueError, KeyError, TypeError):
+            meta_code = "unknown"
+        logger.warning("WhatsApp alert failed for inquiry id %s (HTTP %s, Meta code %s)", inquiry["id"], error.code, meta_code)
+    except (OSError, ValueError) as error:
+        logger.warning("WhatsApp alert failed for inquiry id %s (%s)", inquiry["id"], type(error).__name__)
+    return False
+
+
+def notify_new_inquiry(inquiry):
+    """Runs after the enquiry is saved, so a slow or failed notice never affects the visitor."""
+    for send in (send_whatsapp_alert, send_inquiry_notifications):
+        try:
+            send(inquiry)
+        except Exception as error:  # One failed channel must not stop the other.
+            logger.error("%s failed for inquiry id %s (%s)", send.__name__, inquiry["id"], type(error).__name__)
+
+
 def send_inquiry_notifications(inquiry):
     """Send customer and staff notices when SMTP is configured; never lose a saved lead on mail failure."""
     host = os.environ.get("SMTP_HOST")
@@ -341,8 +424,8 @@ def send_inquiry_notifications(inquiry):
                 client.login(username, password)
             for message in messages:
                 client.send_message(message)
-    except (OSError, smtplib.SMTPException, ValueError):
-        logger.warning("Inquiry notification delivery failed for inquiry id %s", inquiry["id"])
+    except (OSError, smtplib.SMTPException, ValueError) as error:
+        logger.warning("Inquiry notification delivery failed for inquiry id %s (%s)", inquiry["id"], mail_error_summary(error))
 
 
 def send_admin_email_code(recipient, code, purpose):
@@ -375,8 +458,8 @@ def send_admin_email_code(recipient, code, purpose):
                 client.login(username, password)
             client.send_message(message)
         return True
-    except (OSError, smtplib.SMTPException, ValueError):
-        logger.warning("Admin %s verification email delivery failed", purpose_label)
+    except (OSError, smtplib.SMTPException, ValueError) as error:
+        logger.warning("Admin %s verification email delivery failed (%s)", purpose_label, mail_error_summary(error))
         return False
 
 
@@ -478,7 +561,7 @@ def create_inquiry():
             "destination": destination, "travel_date": travel_date, "travellers": travellers, "notes": notes,
         }
 
-    send_inquiry_notifications(inquiry)
+    threading.Thread(target=notify_new_inquiry, args=(inquiry,), daemon=True).start()
     return jsonify(
         {
             "message": "Enquiry received. The team will follow up to discuss availability and a tailored quote.",
@@ -545,6 +628,12 @@ def update_prices():
 
 @app.post("/api/admin/login")
 @limiter.limit("5 per minute")
+# Pauses sign-in after repeated wrong passwords for the admin email, whichever address they come from.
+@limiter.limit(
+    "10 per 15 minutes",
+    key_func=lambda: "admin-login-failures",
+    deduct_when=lambda _response: g.get("wrong_admin_password", False),
+)
 def admin_login():
     if not admin_configured():
         return jsonify({"error": "Staff access is not configured."}), 503
@@ -560,7 +649,10 @@ def admin_login():
     except (ValueError, TypeError):
         valid_password = False
     if not (valid_user and valid_password):
+        g.wrong_admin_password = valid_user
         return jsonify({"error": "Email or password is incorrect."}), 401
+    if not login_code_required():
+        return start_admin_session(username)
 
     code = f"{secrets.randbelow(1_000_000):06d}"
     code_hash = admin_email_code_digest("login", username, code)
@@ -637,11 +729,7 @@ def verify_admin_login():
             (username,),
         )
 
-    session.clear()
-    session.permanent = True
-    session["admin_user"] = username
-    session["csrf_token"] = secrets.token_urlsafe(32)
-    return jsonify({"authenticated": True, "username": username, "csrf_token": session["csrf_token"]})
+    return start_admin_session(username)
 
 
 @app.get("/api/admin/session")
@@ -650,7 +738,7 @@ def admin_session():
         return jsonify({"authenticated": False, "configured": False})
     username = session.get("admin_user")
     if not username:
-        return jsonify({"authenticated": False, "configured": True})
+        return jsonify({"authenticated": False, "configured": True, "login_code_required": login_code_required()})
     return jsonify({"authenticated": True, "configured": True, "username": username, "csrf_token": session.get("csrf_token")})
 
 

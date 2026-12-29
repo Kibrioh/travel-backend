@@ -24,6 +24,9 @@ services:
         value: abellangat799@gmail.com
       - key: INFINITY_ADMIN_INITIAL_PASSWORD
         sync: false
+      # Set to "false" in Render to sign in with the password only. Any other value requires the emailed code.
+      - key: ADMIN_LOGIN_CODE_REQUIRED
+        sync: false
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT
@@ -33,6 +36,13 @@ services:
       - key: SMTP_PASSWORD
         sync: false
       - key: MAIL_FROM
+        sync: false
+      # WhatsApp alert for each new enquiry. See README.md for setup; leave empty to turn it off.
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_NOTIFY_TO
         sync: false
       # Turns on the chat assistant. Create a key at https://platform.openai.com, add credit and set a spend limit there.
       - key: OPENAI_API_KEY
