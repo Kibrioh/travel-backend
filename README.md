@@ -8,6 +8,26 @@ Deploy the frontend static site first, then create the Blueprint from this repos
 
 Admin sign-in and password changes use six-digit, ten-minute codes sent to the admin email. Sign-in first checks the email and password, then emails a one-time code. Password changes require the current password before sending their code. Configure `SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `MAIL_FROM` in Render. For Gmail, use an app password for SMTP rather than the mailbox sign-in password. The current admin session remains valid after the password changes.
 
+Set `ADMIN_LOGIN_CODE_REQUIRED=false` to sign in with the password only, for example while email is unavailable. Use a long, unique password and turn codes back on once email works. Password changes always need an emailed code. Ten wrong passwords for the admin email within 15 minutes pause sign-in for everyone until that window ends.
+
+## WhatsApp enquiry alerts
+
+Every enquiry is saved to the staff dashboard first. If `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_NOTIFY_TO` are set, the API then sends a WhatsApp alert through Meta's Cloud API. The alert leaves out the customer's phone, email and notes.
+
+Create a template in WhatsApp Manager with category **Utility**, name `new_trip_enquiry`, language **English** (`en`), and this body:
+
+```
+New trip enquiry #{{1}} from {{2}}.
+Destination: {{3}}
+Travel date: {{4}}
+Travellers: {{5}}
+Open the staff dashboard to see the full details and reply.
+```
+
+`WHATSAPP_NOTIFY_TO` is the staff number with country code, for example `2547XXXXXXXX`. It must be a different number from the one that sends the alerts. If the template uses another name or language, set `WHATSAPP_TEMPLATE_NAME` or `WHATSAPP_TEMPLATE_LANGUAGE`.
+
+## Health and database
+
 The API health endpoint is `/api/health`. `DATABASE_URL` must be a PostgreSQL connection string in production. Use a pooled PostgreSQL URL for Render web traffic. The API applies credentialed CORS only to the configured frontend origin.
 
 Never commit `.env`, database files, password hashes, SMTP credentials, or customer enquiry exports.
