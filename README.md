@@ -10,6 +10,12 @@ Admin sign-in and password changes use six-digit, ten-minute codes sent to the a
 
 Set `ADMIN_LOGIN_CODE_REQUIRED=false` to sign in with the password only, for example while email is unavailable. Use a long, unique password and turn codes back on once email works. Password changes always need an emailed code. Ten wrong passwords for the admin email within 15 minutes pause sign-in for everyone until that window ends.
 
+## Staff dashboard
+
+The dashboard at `/admin` has an overview, a searchable enquiry list, reply templates, follow-up dates, private notes and a history for each enquiry. Replies open in the staff member's own WhatsApp, email or phone app. The dashboard cannot see whether a message was sent, so staff confirm it to save it to the history. The first saved reply moves a New enquiry to Contacted. The new columns and the `inquiry_activity` table are created when the API starts.
+
+Deploy the backend before the frontend, because the new dashboard pages need the new API routes.
+
 ## WhatsApp enquiry alerts
 
 Every enquiry is saved to the staff dashboard first. If `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_NOTIFY_TO` are set, the API then sends a WhatsApp alert through Meta's Cloud API. The alert leaves out the customer's phone, email and notes.
