@@ -52,6 +52,9 @@ FRONTEND_ORIGINS = {
     if origin.strip()
 }
 MAX_BODY_BYTES = 32_000
+FINISHED_STATUSES = ("Completed", "Closed")
+CONTACT_KINDS = ("whatsapp", "email", "call")
+NAIROBI = timezone(timedelta(hours=3))
 STATUSES = ("New", "Contacted", "Quotation Sent", "Confirmed", "Completed", "Closed")
 
 
@@ -114,6 +117,12 @@ def connect_db():
 PRICES_TABLE = "CREATE TABLE IF NOT EXISTS prices (key TEXT PRIMARY KEY, amount DOUBLE PRECISION NOT NULL, updated_at TEXT NOT NULL)"
 
 
+ACTIVITY_TABLE = """CREATE TABLE IF NOT EXISTS inquiry_activity (
+    id {id_type}, inquiry_id BIGINT NOT NULL, created_at TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
+)"""
+ACTIVITY_INDEX = "CREATE INDEX IF NOT EXISTS idx_inquiry_activity ON inquiry_activity(inquiry_id, id)"
+
+
 def current_prices():
     prices = {key: item["default"] for key, item in DEFAULT_PRICES.items()}
     with connect_db() as connection:
@@ -126,6 +135,8 @@ def current_prices():
 def initialize_db():
     if USE_POSTGRES:
         with connect_db() as connection:
+            # Several server processes start together; only one may change the tables at a time.
+            connection.execute("SELECT pg_advisory_xact_lock(7270011)")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS inquiries (
                     id BIGSERIAL PRIMARY KEY,
@@ -145,6 +156,10 @@ def initialize_db():
             )
             connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'New'")
             connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS assigned_to TEXT")
+            connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS follow_up_on TEXT")
+            connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS last_contacted_at TEXT")
+            connection.execute(ACTIVITY_TABLE.format(id_type="BIGSERIAL PRIMARY KEY"))
+            connection.execute(ACTIVITY_INDEX)
             connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_created ON inquiries(created_at DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status)")
             connection.execute(
@@ -190,6 +205,11 @@ def initialize_db():
             connection.execute("ALTER TABLE inquiries ADD COLUMN status TEXT NOT NULL DEFAULT 'New'")
         if "assigned_to" not in columns:
             connection.execute("ALTER TABLE inquiries ADD COLUMN assigned_to TEXT")
+        for column in ("follow_up_on", "last_contacted_at"):
+            if column not in columns:
+                connection.execute(f"ALTER TABLE inquiries ADD COLUMN {column} TEXT")
+        connection.execute(ACTIVITY_TABLE.format(id_type="INTEGER PRIMARY KEY AUTOINCREMENT"))
+        connection.execute(ACTIVITY_INDEX)
         connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_created ON inquiries(created_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status)")
         connection.execute(
@@ -739,7 +759,10 @@ def admin_session():
     username = session.get("admin_user")
     if not username:
         return jsonify({"authenticated": False, "configured": True, "login_code_required": login_code_required()})
-    return jsonify({"authenticated": True, "configured": True, "username": username, "csrf_token": session.get("csrf_token")})
+    return jsonify({
+        "authenticated": True, "configured": True, "username": username, "csrf_token": session.get("csrf_token"),
+        "login_code_required": login_code_required(),
+    })
 
 
 @app.post("/api/admin/logout")
@@ -851,44 +874,177 @@ def confirm_admin_password_change():
     return jsonify({"changed": True, "csrf_token": session["csrf_token"]})
 
 
+def today_in_kenya():
+    return datetime.now(NAIROBI).date()
+
+
+def log_activity(connection, inquiry_id, kind, body):
+    connection.execute(
+        "INSERT INTO inquiry_activity (inquiry_id, created_at, kind, body) VALUES (?, ?, ?, ?)",
+        (inquiry_id, datetime.now(timezone.utc).isoformat(), kind, body),
+    )
+
+
+def inquiry_with_activity(connection, inquiry_id):
+    row = connection.execute("SELECT * FROM inquiries WHERE id = ?", (inquiry_id,)).fetchone()
+    if not row:
+        return None
+    activity = connection.execute(
+        "SELECT id, created_at, kind, body FROM inquiry_activity WHERE inquiry_id = ? ORDER BY id DESC LIMIT 200", (inquiry_id,)
+    ).fetchall()
+    return {"inquiry": dict(row), "activity": [dict(item) for item in activity]}
+
+
+@app.get("/api/admin/summary")
+@require_admin
+def admin_summary():
+    today = today_in_kenya()
+    this_week = today - timedelta(days=today.weekday())
+    weeks = [this_week - timedelta(weeks=offset) for offset in range(7, -1, -1)]
+    since = datetime(weeks[0].year, weeks[0].month, weeks[0].day, tzinfo=NAIROBI).astimezone(timezone.utc).isoformat()
+    due_filter = "follow_up_on IS NOT NULL AND follow_up_on <= ? AND status NOT IN (?, ?)"
+    due_values = (today.isoformat(), *FINISHED_STATUSES)
+    with connect_db() as connection:
+        by_status = dict.fromkeys(STATUSES, 0)
+        for row in connection.execute("SELECT status, COUNT(*) AS total FROM inquiries GROUP BY status").fetchall():
+            by_status[row["status"]] = row["total"]
+        due = connection.execute(f"SELECT COUNT(*) AS total FROM inquiries WHERE {due_filter}", due_values).fetchone()["total"]
+        recent = connection.execute("SELECT created_at FROM inquiries WHERE created_at >= ?", (since,)).fetchall()
+        destinations = connection.execute(
+            "SELECT destination, COUNT(*) AS total FROM inquiries GROUP BY destination ORDER BY total DESC, destination LIMIT 5"
+        ).fetchall()
+        attention = connection.execute(
+            f"""SELECT id, name, destination, status, created_at, follow_up_on FROM inquiries
+                WHERE status = 'New' OR ({due_filter})
+                ORDER BY CASE WHEN status = 'New' THEN 0 ELSE 1 END, created_at LIMIT 8""",
+            due_values,
+        ).fetchall()
+    per_week = dict.fromkeys(weeks, 0)
+    for row in recent:
+        day = datetime.fromisoformat(row["created_at"]).astimezone(NAIROBI).date()
+        week = day - timedelta(days=day.weekday())
+        if week in per_week:
+            per_week[week] += 1
+    return jsonify({
+        "today": today.isoformat(),
+        "total": sum(by_status.values()),
+        "waiting": by_status["New"],
+        "due": due,
+        "by_status": [{"status": status, "total": by_status[status]} for status in STATUSES],
+        "per_week": [{"week": week.isoformat(), "total": total} for week, total in per_week.items()],
+        "destinations": [dict(row) for row in destinations],
+        "attention": [dict(row) for row in attention],
+    })
+
+
 @app.get("/api/admin/inquiries")
 @require_admin
 def admin_inquiries():
     status = clean(request.args.get("status"), 30)
+    search = clean(request.args.get("q"), 100).lower()
     page = max(1, min(request.args.get("page", default=1, type=int) or 1, 10_000))
     page_size = 50
+    conditions, values = [], []
+    if status in STATUSES:
+        conditions.append("status = ?")
+        values.append(status)
+    if request.args.get("due") == "yes":
+        conditions.append("follow_up_on IS NOT NULL AND follow_up_on <= ? AND status NOT IN (?, ?)")
+        values += [today_in_kenya().isoformat(), *FINISHED_STATUSES]
+    if search:
+        pattern = "%" + re.sub(r"([!%_])", r"!\1", search) + "%"
+        fields = ("name", "email", "phone", "destination", "notes", "assigned_to")
+        matches = [f"LOWER(COALESCE({field}, '')) LIKE ? ESCAPE '!'" for field in fields]
+        values += [pattern] * len(fields)
+        if re.fullmatch(r"#?\d{1,9}", search):
+            matches.append("id = ?")
+            values.append(int(search.lstrip("#")))
+        conditions.append(f"({' OR '.join(matches)})")
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     with connect_db() as connection:
-        if status in STATUSES:
-            total = connection.execute("SELECT COUNT(*) AS total FROM inquiries WHERE status = ?", (status,)).fetchone()["total"]
-            rows = connection.execute(
-                "SELECT * FROM inquiries WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                (status, page_size, (page - 1) * page_size),
-            ).fetchall()
-        else:
-            total = connection.execute("SELECT COUNT(*) AS total FROM inquiries").fetchone()["total"]
-            rows = connection.execute(
-                "SELECT * FROM inquiries ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                (page_size, (page - 1) * page_size),
-            ).fetchall()
+        total = connection.execute(f"SELECT COUNT(*) AS total FROM inquiries {where}", tuple(values)).fetchone()["total"]
+        rows = connection.execute(
+            f"SELECT * FROM inquiries {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*values, page_size, (page - 1) * page_size),
+        ).fetchall()
     return jsonify({"inquiries": [dict(row) for row in rows], "total": total, "page": page, "page_size": page_size, "statuses": STATUSES})
+
+
+@app.get("/api/admin/inquiries/<int:inquiry_id>")
+@require_admin
+def admin_inquiry(inquiry_id):
+    with connect_db() as connection:
+        result = inquiry_with_activity(connection, inquiry_id)
+    return jsonify(result) if result else (jsonify({"error": "Enquiry not found."}), 404)
 
 
 @app.patch("/api/admin/inquiries/<int:inquiry_id>")
 @require_admin
 def update_inquiry(inquiry_id):
-    payload = request.get_json(silent=True) or {}
-    status = clean(payload.get("status"), 30)
-    assigned_to = clean(payload.get("assigned_to"), 120)
-    if status not in STATUSES:
-        return jsonify({"error": "Choose a valid lead status."}), 400
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Send the changes as JSON."}), 400
+    updates = {}
+    if "status" in payload:
+        updates["status"] = clean(payload["status"], 30)
+        if updates["status"] not in STATUSES:
+            return jsonify({"error": "Choose a valid lead status."}), 400
+    if "assigned_to" in payload:
+        updates["assigned_to"] = clean(payload["assigned_to"], 120) or None
+    if "follow_up_on" in payload:
+        updates["follow_up_on"] = clean(payload["follow_up_on"], 10) or None
+        if updates["follow_up_on"]:
+            try:
+                updates["follow_up_on"] = date.fromisoformat(updates["follow_up_on"]).isoformat()
+            except ValueError:
+                return jsonify({"error": "Choose a valid follow-up date."}), 400
+    if not updates:
+        return jsonify({"error": "There is nothing to update."}), 400
+
+    messages = {
+        "status": lambda old, new: f"Status changed from {old} to {new}",
+        "assigned_to": lambda _old, new: f"Assigned to {new}" if new else "Assignment removed",
+        "follow_up_on": lambda _old, new: f"Follow-up set for {new}" if new else "Follow-up cleared",
+    }
     with connect_db() as connection:
-        cursor = connection.execute(
-            "UPDATE inquiries SET status = ?, assigned_to = ? WHERE id = ?",
-            (status, assigned_to or None, inquiry_id),
-        )
-        if cursor.rowcount == 0:
+        row = connection.execute("SELECT * FROM inquiries WHERE id = ?", (inquiry_id,)).fetchone()
+        if not row:
             return jsonify({"error": "Enquiry not found."}), 404
-    return jsonify({"message": "Enquiry updated."})
+        for column, value in updates.items():
+            if (row[column] or None) == value:
+                continue
+            connection.execute(f"UPDATE inquiries SET {column} = ? WHERE id = ?", (value, inquiry_id))
+            log_activity(connection, inquiry_id, "update", messages[column](row[column], value))
+        result = inquiry_with_activity(connection, inquiry_id)
+    return jsonify(result)
+
+
+@app.post("/api/admin/inquiries/<int:inquiry_id>/activity")
+@require_admin
+def add_inquiry_activity(inquiry_id):
+    """Record an internal note, or a reply that staff sent from their own WhatsApp, email or phone."""
+    payload = request.get_json(silent=True)
+    payload = payload if isinstance(payload, dict) else {}
+    kind = clean(payload.get("kind"), 20)
+    body = str(payload.get("body") or "").replace("\x00", "").strip()[:4000]  # Keeps line breaks.
+    if kind not in ("note", *CONTACT_KINDS):
+        return jsonify({"error": "Choose a note, WhatsApp, email or call."}), 400
+    if not body:
+        return jsonify({"error": "Write something to save."}), 400
+    with connect_db() as connection:
+        row = connection.execute("SELECT status FROM inquiries WHERE id = ?", (inquiry_id,)).fetchone()
+        if not row:
+            return jsonify({"error": "Enquiry not found."}), 404
+        log_activity(connection, inquiry_id, kind, body)
+        if kind in CONTACT_KINDS:
+            connection.execute(
+                "UPDATE inquiries SET last_contacted_at = ? WHERE id = ?", (datetime.now(timezone.utc).isoformat(), inquiry_id)
+            )
+            if row["status"] == "New":
+                connection.execute("UPDATE inquiries SET status = 'Contacted' WHERE id = ?", (inquiry_id,))
+                log_activity(connection, inquiry_id, "update", "Status changed from New to Contacted")
+        result = inquiry_with_activity(connection, inquiry_id)
+    return jsonify(result), 201
 
 
 def csv_safe(value):
@@ -905,9 +1061,9 @@ def export_inquiries():
         rows = connection.execute("SELECT * FROM inquiries ORDER BY created_at DESC LIMIT 10000").fetchall()
     output = io.StringIO(newline="")
     writer = csv.writer(output)
-    writer.writerow(("ID", "Created at", "Name", "Email", "Phone", "Destination", "Travel date", "Travellers", "Flexible", "Notes", "Status", "Assigned to"))
+    writer.writerow(("ID", "Created at", "Name", "Email", "Phone", "Destination", "Travel date", "Travellers", "Flexible", "Notes", "Status", "Assigned to", "Follow up on", "Last contacted at"))
     for row in rows:
-        writer.writerow(csv_safe(row[key]) for key in ("id", "created_at", "name", "email", "phone", "destination", "travel_date", "travellers", "date_flexible", "notes", "status", "assigned_to"))
+        writer.writerow(csv_safe(row[key]) for key in ("id", "created_at", "name", "email", "phone", "destination", "travel_date", "travellers", "date_flexible", "notes", "status", "assigned_to", "follow_up_on", "last_contacted_at"))
     data = io.BytesIO(output.getvalue().encode("utf-8-sig"))
     return send_file(data, mimetype="text/csv; charset=utf-8", as_attachment=True, download_name="infinity-inquiries.csv")
 
