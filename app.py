@@ -120,6 +120,11 @@ PRICES_TABLE = "CREATE TABLE IF NOT EXISTS prices (key TEXT PRIMARY KEY, amount 
 ACTIVITY_TABLE = """CREATE TABLE IF NOT EXISTS inquiry_activity (
     id {id_type}, inquiry_id BIGINT NOT NULL, created_at TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 )"""
+REVIEW_STATUSES = ("Pending", "Published", "Hidden")
+REVIEWS_TABLE = """CREATE TABLE IF NOT EXISTS reviews (
+    id {id_type}, created_at TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL, country TEXT, trip TEXT,
+    rating INTEGER NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Pending'
+)"""
 ACTIVITY_INDEX = "CREATE INDEX IF NOT EXISTS idx_inquiry_activity ON inquiry_activity(inquiry_id, id)"
 
 
@@ -159,6 +164,7 @@ def initialize_db():
             connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS follow_up_on TEXT")
             connection.execute("ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS last_contacted_at TEXT")
             connection.execute(ACTIVITY_TABLE.format(id_type="BIGSERIAL PRIMARY KEY"))
+            connection.execute(REVIEWS_TABLE.format(id_type="BIGSERIAL PRIMARY KEY"))
             connection.execute(ACTIVITY_INDEX)
             connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_created ON inquiries(created_at DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status)")
@@ -209,6 +215,7 @@ def initialize_db():
             if column not in columns:
                 connection.execute(f"ALTER TABLE inquiries ADD COLUMN {column} TEXT")
         connection.execute(ACTIVITY_TABLE.format(id_type="INTEGER PRIMARY KEY AUTOINCREMENT"))
+        connection.execute(REVIEWS_TABLE.format(id_type="INTEGER PRIMARY KEY AUTOINCREMENT"))
         connection.execute(ACTIVITY_INDEX)
         connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_created ON inquiries(created_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status)")
@@ -491,7 +498,7 @@ def add_security_headers(response):
         if origin in FRONTEND_ORIGINS:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Credentials"] = "true"
-            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, OPTIONS"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
             response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-CSRF-Token"
             response.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
             response.headers["Access-Control-Max-Age"] = "600"
@@ -909,6 +916,7 @@ def admin_summary():
         for row in connection.execute("SELECT status, COUNT(*) AS total FROM inquiries GROUP BY status").fetchall():
             by_status[row["status"]] = row["total"]
         due = connection.execute(f"SELECT COUNT(*) AS total FROM inquiries WHERE {due_filter}", due_values).fetchone()["total"]
+        reviews_pending = connection.execute("SELECT COUNT(*) AS total FROM reviews WHERE status = 'Pending'").fetchone()["total"]
         recent = connection.execute("SELECT created_at FROM inquiries WHERE created_at >= ?", (since,)).fetchall()
         destinations = connection.execute(
             "SELECT destination, COUNT(*) AS total FROM inquiries GROUP BY destination ORDER BY total DESC, destination LIMIT 5"
@@ -930,6 +938,7 @@ def admin_summary():
         "total": sum(by_status.values()),
         "waiting": by_status["New"],
         "due": due,
+        "reviews_pending": reviews_pending,
         "by_status": [{"status": status, "total": by_status[status]} for status in STATUSES],
         "per_week": [{"week": week.isoformat(), "total": total} for week, total in per_week.items()],
         "destinations": [dict(row) for row in destinations],
@@ -1066,6 +1075,98 @@ def export_inquiries():
         writer.writerow(csv_safe(row[key]) for key in ("id", "created_at", "name", "email", "phone", "destination", "travel_date", "travellers", "date_flexible", "notes", "status", "assigned_to", "follow_up_on", "last_contacted_at"))
     data = io.BytesIO(output.getvalue().encode("utf-8-sig"))
     return send_file(data, mimetype="text/csv; charset=utf-8", as_attachment=True, download_name="infinity-inquiries.csv")
+
+
+@app.get("/api/reviews")
+def public_reviews():
+    page = max(1, min(request.args.get("page", default=1, type=int) or 1, 10_000))
+    page_size = 6
+    with connect_db() as connection:
+        totals = connection.execute("SELECT COUNT(*) AS total, AVG(rating) AS average FROM reviews WHERE status = 'Published'").fetchone()
+        rows = connection.execute(
+            """SELECT id, created_at, name, country, trip, rating, body FROM reviews
+               WHERE status = 'Published' ORDER BY id DESC LIMIT ? OFFSET ?""",
+            (page_size, (page - 1) * page_size),
+        ).fetchall()
+    average = round(float(totals["average"]), 1) if totals["total"] else None
+    return jsonify({"reviews": [dict(row) for row in rows], "total": totals["total"], "average": average, "page": page})
+
+
+@app.post("/api/reviews")
+@limiter.limit("5 per hour")
+def create_review():
+    payload = request.get_json(silent=True)
+    payload = payload if isinstance(payload, dict) else {}
+    received = {"message": "Thank you. Your review has been received and will appear once our team has checked it."}
+    if clean(payload.get("website"), 200):
+        return jsonify(received), 201
+
+    name = clean(payload.get("name"), 60)
+    email = clean(payload.get("email"), 254).lower()
+    country = clean(payload.get("country"), 60)
+    trip = clean(payload.get("trip"), 100)
+    body = str(payload.get("body") or "").replace("\x00", "").replace("\r\n", "\n")
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    rating = str(payload.get("rating", ""))
+    if len(name) < 2:
+        return jsonify({"error": "Enter your name."}), 400
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        return jsonify({"error": "Enter a valid email address."}), 400
+    if rating not in ("1", "2", "3", "4", "5"):
+        return jsonify({"error": "Choose a rating from 1 to 5 stars."}), 400
+    if not 20 <= len(body) <= 1500:
+        return jsonify({"error": "Write a review of between 20 and 1,500 characters."}), 400
+    if payload.get("publish_consent") != "yes":
+        return jsonify({"error": "Agree to your review being published."}), 400
+    with connect_db() as connection:
+        connection.execute(
+            "INSERT INTO reviews (created_at, name, email, country, trip, rating, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (datetime.now(timezone.utc).isoformat(), name, email, country or None, trip or None, int(rating), body),
+        )
+    return jsonify(received), 201
+
+
+@app.get("/api/admin/reviews")
+@require_admin
+def admin_reviews():
+    status = clean(request.args.get("status"), 20)
+    if status not in REVIEW_STATUSES:
+        status = "Pending"
+    page = max(1, min(request.args.get("page", default=1, type=int) or 1, 10_000))
+    page_size = 30
+    with connect_db() as connection:
+        counts = dict.fromkeys(REVIEW_STATUSES, 0)
+        for row in connection.execute("SELECT status, COUNT(*) AS total FROM reviews GROUP BY status").fetchall():
+            counts[row["status"]] = row["total"]
+        # A matching enquiry helps staff recognise a real client.
+        rows = connection.execute(
+            """SELECT reviews.*, (SELECT MAX(inquiries.id) FROM inquiries WHERE inquiries.email = reviews.email) AS inquiry_id
+               FROM reviews WHERE status = ? ORDER BY id DESC LIMIT ? OFFSET ?""",
+            (status, page_size, (page - 1) * page_size),
+        ).fetchall()
+    return jsonify({"reviews": [dict(row) for row in rows], "counts": counts, "page": page})
+
+
+@app.patch("/api/admin/reviews/<int:review_id>")
+@require_admin
+def update_review(review_id):
+    payload = request.get_json(silent=True)
+    status = clean(payload.get("status"), 20) if isinstance(payload, dict) else ""
+    if status not in REVIEW_STATUSES:
+        return jsonify({"error": "Choose a valid review status."}), 400
+    with connect_db() as connection:
+        if connection.execute("UPDATE reviews SET status = ? WHERE id = ?", (status, review_id)).rowcount == 0:
+            return jsonify({"error": "Review not found."}), 404
+    return jsonify({"message": "Review updated."})
+
+
+@app.delete("/api/admin/reviews/<int:review_id>")
+@require_admin
+def delete_review(review_id):
+    with connect_db() as connection:
+        if connection.execute("DELETE FROM reviews WHERE id = ?", (review_id,)).rowcount == 0:
+            return jsonify({"error": "Review not found."}), 404
+    return jsonify({"message": "Review deleted."})
 
 
 @app.errorhandler(413)

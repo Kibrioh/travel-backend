@@ -16,6 +16,10 @@ The dashboard at `/admin` has an overview, a searchable enquiry list, reply temp
 
 Deploy the backend before the frontend, because the new dashboard pages need the new API routes.
 
+## Client reviews
+
+Visitors submit reviews on the homepage. Each one stays private until staff publish it under **Reviews** in the dashboard. Staff can publish, hide or delete a review but cannot change its text or rating. Reviewer email addresses are never sent to the public site. Share `https://YOUR-SITE/#write-review` with past clients to open the form directly.
+
 ## WhatsApp enquiry alerts
 
 Every enquiry is saved to the staff dashboard first. If `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_NOTIFY_TO` are set, the API then sends a WhatsApp alert through Meta's Cloud API. The alert leaves out the customer's phone, email and notes.
